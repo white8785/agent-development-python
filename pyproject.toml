@@ -1,0 +1,70 @@
+[project]
+name = "agent-dev"
+version = "0.1.0"
+description = "Python coding agent with Textual TUI"
+requires-python = ">=3.12"
+dependencies = [
+    "openai>=1.60.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "textual>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.9.0",
+]
+
+[project.scripts]
+agent-dev = "agent_dev.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatchling.build.targets.wheel]
+packages = ["src/agent_dev"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 99
+src = ["src"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",     # pycodestyle errors and warnings
+    "F",          # pyflakes
+    "I",          # isort (import ordering)
+    "N",          # pep8-naming
+    "UP",         # pyupgrade (modern syntax)
+    "B",          # flake8-bugbear (common pitfalls)
+    "A",          # flake8-builtins (shadowing builtins)
+    "SIM",        # flake8-simplify (simplification suggestions)
+    "RUF",        # ruff-specific rules
+    "S",          # bandit (security)
+    "PT",         # flake8-pytest-style
+    "C4",         # flake8-comprehensions
+    "DTZ",        # flake8-datetimez (timezone-aware datetimes)
+    "T20",        # flake8-print (no print in production)
+    "PIE",        # flake8-pie (misc. lints)
+    "RET",        # flake8-return (return statement consistency)
+    "TCH",        # flake8-type-checking (TYPE_CHECKING imports)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agent_dev"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]  # Allow assert in tests
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]

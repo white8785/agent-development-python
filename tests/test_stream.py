@@ -1,87 +1,123 @@
-"""Tests for EventStream."""
+"""Tests for agent.stream -- message building and stop-reason mapping."""
 
-import asyncio
+from __future__ import annotations
 
-import pytest
+import unittest
 
-from agent_dev.agent.stream import EventStream
-
-
-@pytest.mark.asyncio
-async def test_event_stream_basic() -> None:
-    """Test basic EventStream push and iteration."""
-    stream: EventStream[str, int] = EventStream()
-
-    # Producer task
-    async def producer() -> int:
-        stream.push("event1")
-        stream.push("event2")
-        stream.push("event3")
-        stream.end(42)
-        return 42
-
-    # Start producer
-    _task = asyncio.create_task(producer())  # noqa: RUF006
-
-    # Consume events
-    events = []
-    async for event in stream:
-        events.append(event)
-
-    # Get result
-    result = await stream.result()
-
-    assert events == ["event1", "event2", "event3"]
-    assert result == 42
+from agent.stream import _build_messages, _build_tools, _map_stop_reason
+from agent.types import (
+    AssistantMessage,
+    Context,
+    TextContent,
+    Tool,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 
 
-@pytest.mark.asyncio
-async def test_event_stream_with_error() -> None:
-    """Test EventStream with error."""
-    stream: EventStream[str, int] = EventStream()
+class TestBuildMessages(unittest.TestCase):
+    def test_system_prompt_included(self) -> None:
+        ctx = Context(system_prompt="Be helpful.")
+        messages = _build_messages(ctx)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[0]["content"], "Be helpful.")
 
-    # Producer task that fails
-    async def producer() -> int:
-        stream.push("event1")
-        stream.end_with_error(ValueError("test error"))
-        return 0
+    def test_no_system_prompt(self) -> None:
+        ctx = Context()
+        messages = _build_messages(ctx)
+        self.assertEqual(messages, [])
 
-    # Start producer
-    _task = asyncio.create_task(producer())  # noqa: RUF006
+    def test_user_message(self) -> None:
+        ctx = Context(messages=[UserMessage(content="hello")])
+        messages = _build_messages(ctx)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(messages[0]["content"], "hello")
 
-    # Consume events
-    events = []
-    async for event in stream:
-        events.append(event)
+    def test_assistant_message_with_text(self) -> None:
+        msg = AssistantMessage(content=[TextContent(text="response")])
+        ctx = Context(messages=[msg])
+        messages = _build_messages(ctx)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "assistant")
+        self.assertEqual(messages[0]["content"], "response")
 
-    # Get result should raise
-    with pytest.raises(ValueError, match="test error"):
-        await stream.result()
+    def test_assistant_message_with_tool_call(self) -> None:
+        tc = ToolCall(id="tc_1", name="read_file", arguments={"path": "/tmp/x"})
+        msg = AssistantMessage(content=[tc])
+        ctx = Context(messages=[msg])
+        messages = _build_messages(ctx)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "assistant")
+        self.assertIn("tool_calls", messages[0])
+        self.assertEqual(messages[0]["tool_calls"][0]["id"], "tc_1")
+        self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "read_file")
+
+    def test_tool_result_message(self) -> None:
+        msg = ToolResultMessage(
+            tool_call_id="tc_1",
+            tool_name="read_file",
+            content="file contents",
+        )
+        ctx = Context(messages=[msg])
+        messages = _build_messages(ctx)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "tool")
+        self.assertEqual(messages[0]["tool_call_id"], "tc_1")
+        self.assertEqual(messages[0]["content"], "file contents")
+
+    def test_full_conversation(self) -> None:
+        tc = ToolCall(id="tc_1", name="echo", arguments={"text": "hi"})
+        ctx = Context(
+            system_prompt="system",
+            messages=[
+                UserMessage(content="do something"),
+                AssistantMessage(content=[tc], stop_reason="tool_use"),
+                ToolResultMessage(tool_call_id="tc_1", tool_name="echo", content="echoed"),
+                AssistantMessage(content=[TextContent(text="Done.")]),
+            ],
+        )
+        messages = _build_messages(ctx)
+        roles = [m["role"] for m in messages]
+        self.assertEqual(roles, ["system", "user", "assistant", "tool", "assistant"])
 
 
-@pytest.mark.asyncio
-async def test_event_stream_result_before_iteration() -> None:
-    """Test getting result before iteration completes."""
-    stream: EventStream[str, str] = EventStream()
+class TestBuildTools(unittest.TestCase):
+    def test_empty_tools(self) -> None:
+        ctx = Context()
+        self.assertEqual(_build_tools(ctx), [])
 
-    # Producer
-    async def producer() -> str:
-        await asyncio.sleep(0.1)
-        stream.push("event1")
-        stream.end("done")
-        return "done"
+    def test_tool_format(self) -> None:
+        async def noop() -> str:
+            return ""
 
-    # Start producer
-    _task = asyncio.create_task(producer())  # noqa: RUF006
+        tool = Tool(
+            name="test",
+            description="A test",
+            parameters={"type": "object", "properties": {"x": {"type": "string"}}},
+            execute=noop,
+        )
+        ctx = Context(tools=[tool])
+        result = _build_tools(ctx)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["type"], "function")
+        self.assertEqual(result[0]["function"]["name"], "test")
+        self.assertEqual(result[0]["function"]["description"], "A test")
+        self.assertIn("properties", result[0]["function"]["parameters"])
 
-    # Get result (should wait for end)
-    result = await stream.result()
-    assert result == "done"
 
-    # Can still iterate - events remain in queue
-    events = []
-    async for event in stream:
-        events.append(event)
+class TestMapStopReason(unittest.TestCase):
+    def test_known_reasons(self) -> None:
+        self.assertEqual(_map_stop_reason("stop"), "stop")
+        self.assertEqual(_map_stop_reason("length"), "length")
+        self.assertEqual(_map_stop_reason("tool_calls"), "tool_use")
+        self.assertEqual(_map_stop_reason("function_call"), "tool_use")
 
-    # Events are still available after getting result
-    assert events == ["event1"]
+    def test_unknown_reason_defaults_to_stop(self) -> None:
+        self.assertEqual(_map_stop_reason("unknown_thing"), "stop")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,27 @@
+/* Agent Pi TUI layout
+ *
+ * 3-column layout: Sidebar (left dock) | Chat (center, fills) | Detail (right dock)
+ * InputBar docks to bottom.
+ */
+
+Screen {
+    layout: horizontal;
+}
+
+/* Override defaults set in widget DEFAULT_CSS where needed */
+
+#chat-log {
+    scrollbar-size: 1 1;
+}
+
+#detail-log {
+    scrollbar-size: 1 1;
+}
+
+Header {
+    dock: top;
+}
+
+Footer {
+    dock: bottom;
+}

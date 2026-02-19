@@ -1,88 +1,159 @@
-"""Tests for agent types and message serialization."""
+"""Tests for agent.types -- message models, serialization, and discriminated unions."""
 
-from agent_dev.agent.types import (
+from __future__ import annotations
+
+import unittest
+
+from agent.types import (
+    AgentEnd,
+    AgentStart,
     AssistantMessage,
+    Context,
+    MessageDelta,
+    StreamDone,
+    StreamError,
+    StreamStart,
+    StreamTextDelta,
+    StreamToolCallEnd,
     TextContent,
+    Tool,
     ToolCall,
     ToolResultMessage,
-    Usage,
+    TurnEnd,
+    TurnStart,
     UserMessage,
 )
 
 
-def test_user_message_serialization() -> None:
-    """Test UserMessage serialization and deserialization."""
-    msg = UserMessage(content="Hello")
+class TestUserMessage(unittest.TestCase):
+    def test_defaults(self) -> None:
+        msg = UserMessage(content="hello")
+        self.assertEqual(msg.role, "user")
+        self.assertEqual(msg.content, "hello")
+        self.assertIsInstance(msg.timestamp, float)
 
-    # Serialize
-    data = msg.model_dump(mode="json")
-
-    # Deserialize
-    restored = UserMessage.model_validate(data)
-
-    assert restored.role == "user"
-    assert restored.content == "Hello"
-    assert restored.timestamp == msg.timestamp
-
-
-def test_assistant_message_with_text() -> None:
-    """Test AssistantMessage with text content."""
-    msg = AssistantMessage(
-        content=[TextContent(text="Hello world")],
-        model="test-model",
-        usage=Usage(input_tokens=10, output_tokens=20),
-        stop_reason="end_turn",
-    )
-
-    assert msg.text_content() == "Hello world"
-    assert len(msg.tool_calls()) == 0
-
-    # Serialize and deserialize
-    data = msg.model_dump(mode="json")
-    restored = AssistantMessage.model_validate(data)
-
-    assert restored.text_content() == "Hello world"
-    assert restored.model == "test-model"
-    assert restored.usage.total_tokens == 30
+    def test_serialization_roundtrip(self) -> None:
+        msg = UserMessage(content="test", timestamp=1000.0)
+        data = msg.model_dump()
+        restored = UserMessage.model_validate(data)
+        self.assertEqual(restored.content, "test")
+        self.assertEqual(restored.timestamp, 1000.0)
 
 
-def test_assistant_message_with_tool_calls() -> None:
-    """Test AssistantMessage with tool calls."""
-    msg = AssistantMessage(
-        content=[
-            TextContent(text="Let me read that file"),
-            ToolCall(
-                id="call_123",
-                name="read",
-                arguments='{"file_path": "/tmp/test.txt"}',
-            ),
-        ],
-        model="test-model",
-        usage=Usage(input_tokens=10, output_tokens=20),
-        stop_reason="tool_use",
-    )
+class TestAssistantMessage(unittest.TestCase):
+    def test_empty_content(self) -> None:
+        msg = AssistantMessage()
+        self.assertEqual(msg.role, "assistant")
+        self.assertEqual(msg.content, [])
+        self.assertEqual(msg.stop_reason, "stop")
 
-    assert msg.text_content() == "Let me read that file"
-    assert len(msg.tool_calls()) == 1
-    assert msg.tool_calls()[0].name == "read"
+    def test_with_text_and_tool_call(self) -> None:
+        msg = AssistantMessage(
+            content=[
+                TextContent(text="I will read the file."),
+                ToolCall(id="tc_1", name="read_file", arguments={"path": "/tmp/x"}),
+            ],
+            model="test-model",
+            stop_reason="tool_use",
+        )
+        self.assertEqual(len(msg.content), 2)
+        self.assertIsInstance(msg.content[0], TextContent)
+        self.assertIsInstance(msg.content[1], ToolCall)
+        self.assertEqual(msg.stop_reason, "tool_use")
 
 
-def test_tool_result_message() -> None:
-    """Test ToolResultMessage."""
-    msg = ToolResultMessage(
-        tool_call_id="call_123",
-        tool_name="read",
-        content=[TextContent(text="File contents here")],
-        is_error=False,
-    )
+class TestToolResultMessage(unittest.TestCase):
+    def test_success_result(self) -> None:
+        msg = ToolResultMessage(
+            tool_call_id="tc_1",
+            tool_name="read_file",
+            content="file contents here",
+        )
+        self.assertFalse(msg.is_error)
 
-    assert msg.text_content() == "File contents here"
-    assert not msg.is_error
+    def test_error_result(self) -> None:
+        msg = ToolResultMessage(
+            tool_call_id="tc_1",
+            tool_name="read_file",
+            content="Error: file not found",
+            is_error=True,
+        )
+        self.assertTrue(msg.is_error)
 
-    # Serialize and deserialize
-    data = msg.model_dump(mode="json")
-    restored = ToolResultMessage.model_validate(data)
 
-    assert restored.tool_call_id == "call_123"
-    assert restored.tool_name == "read"
-    assert restored.text_content() == "File contents here"
+class TestContext(unittest.TestCase):
+    def test_empty_context(self) -> None:
+        ctx = Context()
+        self.assertEqual(ctx.system_prompt, "")
+        self.assertEqual(ctx.messages, [])
+        self.assertEqual(ctx.tools, [])
+
+    def test_context_with_messages(self) -> None:
+        ctx = Context(
+            system_prompt="You are helpful.",
+            messages=[UserMessage(content="hi")],
+        )
+        self.assertEqual(len(ctx.messages), 1)
+        self.assertEqual(ctx.messages[0].content, "hi")
+
+
+class TestToolDefinition(unittest.TestCase):
+    def test_tool_creation(self) -> None:
+        async def noop() -> str:
+            return "ok"
+
+        tool = Tool(
+            name="test_tool",
+            description="A test tool",
+            parameters={"type": "object", "properties": {}},
+            execute=noop,
+        )
+        self.assertEqual(tool.name, "test_tool")
+
+
+class TestStreamEvents(unittest.TestCase):
+    def test_stream_start(self) -> None:
+        event = StreamStart()
+        self.assertEqual(event.type, "start")
+
+    def test_text_delta(self) -> None:
+        event = StreamTextDelta(delta="hello")
+        self.assertEqual(event.type, "text_delta")
+        self.assertEqual(event.delta, "hello")
+
+    def test_tool_call_end(self) -> None:
+        tc = ToolCall(id="tc_1", name="read_file", arguments={"path": "/tmp/x"})
+        event = StreamToolCallEnd(tool_call=tc)
+        self.assertEqual(event.type, "toolcall_end")
+        self.assertEqual(event.tool_call.name, "read_file")
+
+    def test_stream_done(self) -> None:
+        msg = AssistantMessage(model="m")
+        event = StreamDone(message=msg)
+        self.assertEqual(event.type, "done")
+
+    def test_stream_error(self) -> None:
+        msg = AssistantMessage(model="m", stop_reason="error", error_message="boom")
+        event = StreamError(message=msg)
+        self.assertEqual(event.type, "error")
+        self.assertEqual(event.message.error_message, "boom")
+
+
+class TestAgentEvents(unittest.TestCase):
+    def test_agent_lifecycle(self) -> None:
+        self.assertEqual(AgentStart().type, "agent_start")
+        self.assertEqual(AgentEnd().type, "agent_end")
+
+    def test_turn_lifecycle(self) -> None:
+        self.assertEqual(TurnStart().type, "turn_start")
+        end = TurnEnd(assistant_message=AssistantMessage())
+        self.assertEqual(end.type, "turn_end")
+        self.assertEqual(end.tool_results, [])
+
+    def test_message_delta(self) -> None:
+        event = MessageDelta(delta="chunk")
+        self.assertEqual(event.delta, "chunk")
+
+
+if __name__ == "__main__":
+    unittest.main()

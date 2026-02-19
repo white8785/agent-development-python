@@ -1,156 +1,118 @@
-"""Tests for agent tools."""
+"""Tests for agent.tools -- built-in tool implementations."""
 
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
 from pathlib import Path
 
-import pytest
-
-from agent_dev.tools.edit import EditParams, EditTool
-from agent_dev.tools.read import ReadParams, ReadTool
-from agent_dev.tools.write import WriteParams, WriteTool
-
-
-@pytest.mark.asyncio
-async def test_write_tool(tmp_path: Path) -> None:
-    """Test Write tool."""
-    tool = WriteTool(cwd=tmp_path)
-    params = WriteParams(
-        file_path="test.txt",
-        content="Hello, world!",
-    )
-
-    # Execute tool
-    output_parts = []
-    async for chunk in tool.execute("call_1", params):
-        output_parts.append(chunk)
-
-    output = "".join(output_parts)
-
-    # Verify output message
-    assert "test.txt" in output
-    assert "13 bytes" in output
-
-    # Verify file was created
-    test_file = tmp_path / "test.txt"
-    assert test_file.exists()
-    assert test_file.read_text() == "Hello, world!"
+from agent.tools import (
+    builtin_tools,
+    list_files_tool,
+    read_file_tool,
+    run_command_tool,
+    write_file_tool,
+)
 
 
-@pytest.mark.asyncio
-async def test_read_tool(tmp_path: Path) -> None:
-    """Test Read tool."""
-    # Create a test file
-    test_file = tmp_path / "test.txt"
-    test_file.write_text("Line 1\nLine 2\nLine 3\n")
+class TestReadFileTool(unittest.TestCase):
+    def test_read_existing_file(self) -> None:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            f.write("hello world")
+            path = f.name
+        try:
+            result = asyncio.run(read_file_tool.execute(path=path))
+            self.assertEqual(result, "hello world")
+        finally:
+            Path(path).unlink()
 
-    tool = ReadTool(cwd=tmp_path)
-    params = ReadParams(file_path="test.txt")
+    def test_read_nonexistent_file(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            asyncio.run(read_file_tool.execute(path="/tmp/nonexistent_agent_test_file.txt"))
 
-    # Execute tool
-    output_parts = []
-    async for chunk in tool.execute("call_1", params):
-        output_parts.append(chunk)
-
-    output = "".join(output_parts)
-
-    # Verify output has line numbers and content
-    assert "1\tLine 1" in output
-    assert "2\tLine 2" in output
-    assert "3\tLine 3" in output
+    def test_tool_metadata(self) -> None:
+        self.assertEqual(read_file_tool.name, "read_file")
+        self.assertIn("path", read_file_tool.parameters["properties"])
+        self.assertIn("path", read_file_tool.parameters["required"])
 
 
-@pytest.mark.asyncio
-async def test_read_tool_with_offset_limit(tmp_path: Path) -> None:
-    """Test Read tool with offset and limit."""
-    # Create a test file with many lines
-    test_file = tmp_path / "test.txt"
-    lines = [f"Line {i}" for i in range(1, 11)]
-    test_file.write_text("\n".join(lines))
+class TestWriteFileTool(unittest.TestCase):
+    def test_write_new_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "output.txt")
+            result = asyncio.run(write_file_tool.execute(path=path, content="data"))
+            self.assertIn("Wrote", result)
+            self.assertEqual(Path(path).read_text(), "data")
 
-    tool = ReadTool(cwd=tmp_path)
-    params = ReadParams(
-        file_path="test.txt",
-        offset=5,
-        limit=3,
-    )
+    def test_creates_parent_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "sub" / "dir" / "file.txt")
+            asyncio.run(write_file_tool.execute(path=path, content="nested"))
+            self.assertEqual(Path(path).read_text(), "nested")
 
-    # Execute tool
-    output_parts = []
-    async for chunk in tool.execute("call_1", params):
-        output_parts.append(chunk)
-
-    output = "".join(output_parts)
-
-    # Should have lines 5-7
-    assert "5\tLine 5" in output
-    assert "6\tLine 6" in output
-    assert "7\tLine 7" in output
-
-    # Should not have line 4 or 8
-    assert "4\tLine 4" not in output
-    assert "8\tLine 8" not in output
+    def test_overwrites_existing_file(self) -> None:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            f.write("old")
+            path = f.name
+        try:
+            asyncio.run(write_file_tool.execute(path=path, content="new"))
+            self.assertEqual(Path(path).read_text(), "new")
+        finally:
+            Path(path).unlink()
 
 
-@pytest.mark.asyncio
-async def test_edit_tool(tmp_path: Path) -> None:
-    """Test Edit tool."""
-    # Create a test file
-    test_file = tmp_path / "test.txt"
-    test_file.write_text("Hello, world!\nThis is a test.\n")
+class TestRunCommandTool(unittest.TestCase):
+    def test_simple_command(self) -> None:
+        result = asyncio.run(run_command_tool.execute(command="echo hello"))
+        self.assertIn("hello", result)
 
-    tool = EditTool(cwd=tmp_path)
-    params = EditParams(
-        file_path="test.txt",
-        old_string="world",
-        new_string="Python",
-    )
+    def test_command_with_nonzero_exit(self) -> None:
+        result = asyncio.run(run_command_tool.execute(command="exit 1"))
+        self.assertIn("exited with code 1", result)
 
-    # Execute tool
-    output_parts = []
-    async for chunk in tool.execute("call_1", params):
-        output_parts.append(chunk)
-
-    output = "".join(output_parts)
-
-    # Verify output message
-    assert "Successfully replaced" in output
-
-    # Verify file was modified
-    assert test_file.read_text() == "Hello, Python!\nThis is a test.\n"
+    def test_command_timeout(self) -> None:
+        result = asyncio.run(run_command_tool.execute(command="sleep 10", timeout=1))
+        self.assertIn("timed out", result)
 
 
-@pytest.mark.asyncio
-async def test_edit_tool_string_not_found(tmp_path: Path) -> None:
-    """Test Edit tool with string not found."""
-    test_file = tmp_path / "test.txt"
-    test_file.write_text("Hello, world!\n")
+class TestListFilesTool(unittest.TestCase):
+    def test_list_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "a.txt").touch()
+            (Path(tmpdir) / "b.py").touch()
+            result = asyncio.run(list_files_tool.execute(directory=tmpdir))
+            self.assertIn("a.txt", result)
+            self.assertIn("b.py", result)
 
-    tool = EditTool(cwd=tmp_path)
-    params = EditParams(
-        file_path="test.txt",
-        old_string="Python",
-        new_string="Java",
-    )
+    def test_list_with_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "a.txt").touch()
+            (Path(tmpdir) / "b.py").touch()
+            result = asyncio.run(list_files_tool.execute(directory=tmpdir, pattern="*.py"))
+            self.assertNotIn("a.txt", result)
+            self.assertIn("b.py", result)
 
-    # Should raise ValueError
-    with pytest.raises(ValueError, match="String not found"):
-        async for _chunk in tool.execute("call_1", params):
-            pass
+    def test_list_nonexistent_directory(self) -> None:
+        result = asyncio.run(list_files_tool.execute(directory="/tmp/nonexistent_dir_xyz"))
+        self.assertIn("not a directory", result)
+
+    def test_no_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = asyncio.run(list_files_tool.execute(directory=tmpdir, pattern="*.nope"))
+            self.assertIn("No files matching", result)
 
 
-@pytest.mark.asyncio
-async def test_edit_tool_ambiguous(tmp_path: Path) -> None:
-    """Test Edit tool with ambiguous string."""
-    test_file = tmp_path / "test.txt"
-    test_file.write_text("Hello world\nHello world\n")
+class TestBuiltinToolsList(unittest.TestCase):
+    def test_all_tools_present(self) -> None:
+        names = {t.name for t in builtin_tools}
+        self.assertEqual(names, {"read_file", "write_file", "run_command", "list_files"})
 
-    tool = EditTool(cwd=tmp_path)
-    params = EditParams(
-        file_path="test.txt",
-        old_string="Hello",
-        new_string="Hi",
-    )
+    def test_all_tools_have_schemas(self) -> None:
+        for tool in builtin_tools:
+            self.assertIn("type", tool.parameters)
+            self.assertEqual(tool.parameters["type"], "object")
 
-    # Should raise ValueError about ambiguity
-    with pytest.raises(ValueError, match="appears 2 times"):
-        async for _chunk in tool.execute("call_1", params):
-            pass
+
+if __name__ == "__main__":
+    unittest.main()
